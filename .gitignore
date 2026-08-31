@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.tmp
+
+# Local analysis artifacts & Excel copies (do not publish business data)
+test_data/
+*.xlsx
+
+# Cursor local caches if any
+.cursor/**/__pycache__/
