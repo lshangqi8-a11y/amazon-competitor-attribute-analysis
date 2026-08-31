@@ -1,54 +1,62 @@
 # Amazon Competitor Attribute Analysis
 
-Cursor Skill：从 Excel「属性分析」表，按标题+卖点提炼竞品属性，写回同一源文件（或占用时另存）。全类目通用。
+Cursor Skills：从 Excel 提炼竞品 **产品属性 / 功能属性 / 配件属性**，写回源文件（或占用时另存）。全类目通用。
 
-仓库地址：https://github.com/lshangqi8-a11y/amazon-competitor-attribute-analysis
+**仓库：** https://github.com/lshangqi8-a11y/amazon-competitor-attribute-analysis
+
+---
+
+## 选哪个版本？（请先看这里）
+
+| | **V1 稳定版** | **V2** |
+|--|---------------|--------|
+| Skill 名称 | `amazon-attribute-analysis` | `amazon-attribute-analysis-v2` |
+| 目录 | `.cursor/skills/amazon-attribute-analysis/` | `.cursor/skills/amazon-attribute-analysis-v2/` |
+| 源表 | 必须有「属性分析」 | 必须有「属性分析」（**无则停止并提醒**；不读 `US`） |
+| 读列 | ASIN、商品标题、产品卖点 | ASIN、**SKU**、**详细参数**、商品标题、产品卖点 |
+| 适用 | 只有标题+卖点的旧表 | 卖家精灵等导出的五列表 |
+| 维护 | **冻结稳定，勿随意改** | 新需求迭代在此目录 |
+
+**共同点：** 宽表 `ASIN | 核心属性1…N`；同一 ASIN 对某属性最多计 1 次；模块 A 提炼 → 模块 B 归维 → 程序算频率。
+
+对话里请**写明 Skill 全名**，避免跑错版本。
+
+---
 
 ## 同事安装
 
-1. Clone 本仓库，用 **Cursor** 打开项目根目录  
-2. 安装依赖：
+1. Clone 本仓库，用 Cursor 打开项目根目录  
+2. 安装依赖（两版相同）：
 
 ```bash
 pip install -r .cursor/skills/amazon-attribute-analysis/requirements.txt
+pip install -r .cursor/skills/amazon-attribute-analysis-v2/requirements.txt
 ```
 
-3. 准备源 `.xlsx`：须含子表 **属性分析**，且有列 **ASIN / 商品标题 / 产品卖点**（ASIN 请自行保证唯一）  
-4. 在 Cursor 对话中说明使用 Skill `amazon-attribute-analysis`，并给出你的 Excel 路径  
+3. 准备源 `.xlsx`：子表名必须是 **属性分析**  
+4. 对话示例：
 
-## 标准执行路径（唯一）
-
-```
-read_source.py → AI 模块A（可分批）→ AI 模块B（全量）→ write_results.py
+```text
+使用 amazon-attribute-analysis-v2，分析文件：D:\path\竞品.xlsx
 ```
 
-- **不要**使用任何关键词/启发式脚本冒充分析结果  
-- **大批量**：模块 A 建议每批 **15～20** 个 ASIN，合并全部 `asin_profiles` 后再做模块 B  
-- **写回**：默认覆盖源文件；若文件被 Excel 打开导致失败，自动另存为 `原名_属性分析结果.xlsx`  
+或稳定三列版：
 
-细则见：
-
-- `.cursor/skills/amazon-attribute-analysis/SKILL.md`
-- `.cursor/skills/amazon-attribute-analysis/references/analysis-rules.md`
-
-## 数据范围
-
-仅分析「商品标题」+「产品卖点」。详情页其它字段不在本 Skill 范围内。
-
-## 本地脚本
-
-```bash
-python .cursor/skills/amazon-attribute-analysis/scripts/read_source.py "你的文件.xlsx" -o source.json
-
-# AI 产出完整 analysis.json 后：
-python .cursor/skills/amazon-attribute-analysis/scripts/write_results.py "你的文件.xlsx" analysis.json
-
-# 或指定输出路径：
-python .cursor/skills/amazon-attribute-analysis/scripts/write_results.py "你的文件.xlsx" analysis.json -o "结果.xlsx"
+```text
+使用 amazon-attribute-analysis，分析文件：D:\path\竞品.xlsx
 ```
+
+## V2 流程摘要
+
+```
+read_source.py → AI 模块A（建议每批 5～8 ASIN）→ AI 模块B（全量）→ write_results.py
+```
+
+无「属性分析」子表会直接失败并提示；不会去读 `US` 表。
 
 ## 测试
 
 ```bash
 python -m unittest discover -s .cursor/skills/amazon-attribute-analysis/tests -v
+python -m unittest discover -s .cursor/skills/amazon-attribute-analysis-v2/tests -v
 ```

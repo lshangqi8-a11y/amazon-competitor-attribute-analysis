@@ -1,14 +1,16 @@
 ---
 name: amazon-attribute-analysis
 description: >-
-  全类目通用 Amazon 竞品属性分析：从源xlsx「属性分析」读取ASIN/商品标题/产品卖点；
-  模块A对单ASIN做中文核心属性纯事实提炼（完整性优先，核心属性1…N宽表）；
-  模块B再归维并同义合并为产品/功能/配件汇总；程序计算出现次数与频率后写回源文件。
+  【V1稳定版】全类目通用 Amazon 竞品属性分析：从源xlsx「属性分析」读取ASIN/商品标题/产品卖点；
+  模块A对单ASIN做中文核心属性纯事实提炼；模块B归维同义合并；程序算频率后写回。
+  五列(SKU/详细参数)请用 amazon-attribute-analysis-v2。
   Use when 属性分析, 单ASIN属性分析, 核心属性, fact extraction, synonym merge,
   competitor attribute analysis, category-agnostic Excel analysis.
 ---
 
-# Amazon Attribute Analysis（核心属性事实提炼 → 三维汇总）
+# Amazon Attribute Analysis（V1 稳定版 · 三列）
+
+> **稳定版**：仅 `ASIN + 商品标题 + 产品卖点`。五列场景请用并列 Skill **`amazon-attribute-analysis-v2`**，勿改本目录。
 
 写回用户指定的 **源 Excel**。中文为主。禁止类目写死。
 
