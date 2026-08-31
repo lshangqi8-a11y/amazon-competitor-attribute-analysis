@@ -1,49 +1,84 @@
 ---
 name: amazon-attribute-analysis
 description: >-
-  通用 Amazon 竞品属性分析（产品开发视角）：从用户指定的源 .xlsx「属性分析」表读取 ASIN、商品标题、产品卖点，
-  提炼产品/功能/配件事实，计算出现次数与频率后写回同一源文件。全类目通用，无类目硬编码。
-  Use when the user asks for Amazon attribute analysis, 属性分析, competitor attribute
-  extraction for product development, 产品属性/功能属性/配件属性, or category-agnostic
-  listing fact extraction from Excel.
+  全类目通用 Amazon 竞品属性分析：从源xlsx「属性分析」读取ASIN/商品标题/产品卖点；
+  模块A对单ASIN做中文核心属性纯事实提炼（完整性优先，核心属性1…N宽表）；
+  模块B再归维并同义合并为产品/功能/配件汇总；程序计算出现次数与频率后写回源文件。
+  Use when 属性分析, 单ASIN属性分析, 核心属性, fact extraction, synonym merge,
+  competitor attribute analysis, category-agnostic Excel analysis.
 ---
 
-# Amazon Attribute Analysis（全类目 · 产品开发视角）
+# Amazon Attribute Analysis（核心属性事实提炼 → 三维汇总）
 
-从用户指定的 **源 Excel** 读取「属性分析」，提炼三维属性后 **写回同一源文件**。
+写回用户指定的 **源 Excel**。中文为主。禁止类目写死。
 
-**硬性约束：跨产品类目通用。** 禁止写死任何具体类目/商品知识。只能根据当前「商品标题 + 产品卖点」自适应分析。
+**数据范围（标准边界）**：仅「商品标题」+「产品卖点」。不读详情规格表、A+、后台字段。原文未写明的不补。
 
-**分析立场：** 服务产品开发定规格/定功能/定配件标配，不是做 Listing 摘要或选品推荐。
+细则必须先读：[references/analysis-rules.md](references/analysis-rules.md)
 
-## 执行流程
+## 两模块
+
+1. **模块 A（纯事实提炼）**：完整性优先，只抽中文 `core_attributes`，不做归维/评价/跨 ASIN 合并  
+2. **模块 B（汇总）**：归维 + 中文同义合并 → 产品/功能/配件；程序算次数/频率  
+
+## 标准流程（唯一路径）
 
 ```
-用户指定的源 .xlsx（原地写回）
-→ scripts/read_source.py
-→ AI 按 references/analysis-rules.md 产出三维 JSON
-→ scripts/write_results.py 写回同一源文件
+源.xlsx → read_source.py → AI（模块A，可分批）→ AI（模块B，全量）→ write_results.py 写回
 ```
+
+禁止用关键词脚本/启发式词典代替模块 A/B。
 
 ### 1. 读取
 
 ```bash
-python scripts/read_source.py "PATH/TO/source.xlsx" -o source_records.json
+python scripts/read_source.py "PATH/TO/source.xlsx" -o source.json
 ```
 
-规则：仅 `.xlsx`；Sheet 名完全等于 `属性分析`；按表头名读 `ASIN` / `商品标题` / `产品卖点`；空 ASIN 跳过；N = 有效 ASIN 数。
+### 2. 模块 A（大批量必须分批）
 
-### 2. AI 分析
+- **建议每批 15～20 个 ASIN**（标题+卖点长时再缩小）
+- 每批只产出该批的 `asin_profiles`
+- 全部批次跑完后，合并为一个完整 `asin_profiles`（覆盖源表全部有效 ASIN）
+- 分批时仍遵守 analysis-rules；不要跨批提前做同义合并
 
-**必须先读** [references/analysis-rules.md](references/analysis-rules.md)。
+### 3. 模块 B（全量一次）
+
+- 输入：合并后的全部 `asin_profiles`
+- 输出：`product_attributes` / `function_attributes` / `accessory_attributes`
+- 不要在未完成模块 A 时做模块 B
+
+### 4. 写回
+
+```bash
+python scripts/write_results.py "PATH/TO/source.xlsx" analysis.json
+```
+
+若源文件被 Excel 占用导致写入失败，程序会自动另存为同目录：
+
+`原文件名_属性分析结果.xlsx`
+
+也可手动指定：
+
+```bash
+python scripts/write_results.py "PATH/TO/source.xlsx" analysis.json -o "PATH/TO/另存.xlsx"
+```
+
+### AI 输出 JSON
 
 ```json
 {
+  "asin_profiles": [
+    {
+      "asin": "B0EXAMPLE01",
+      "core_attributes": ["中文事实1", "中文事实2", "中文事实3"]
+    }
+  ],
   "product_attributes": [
     {
-      "category": "比较维度",
-      "attribute": "具体取值",
-      "supporting_asins": ["..."]
+      "category": "材质",
+      "attribute": "毛绒外表",
+      "supporting_asins": ["B0EXAMPLE01", "B0EXAMPLE02"]
     }
   ],
   "function_attributes": [],
@@ -51,56 +86,38 @@ python scripts/read_source.py "PATH/TO/source.xlsx" -o source_records.json
 }
 ```
 
-可选辅助字段（不写进 Excel，仅帮助分析质量）：`fact_kind`、`form_segment`、`evidence`。
+### Excel 结果表
 
-**不要**计算 count / frequency / N。
-
-`category` 必须统一、简短、可复用（同类事实用同一类别名，禁止近义类别散落）。
-
-#### 大数据量
-
-ASIN >40 时可分批抽取，再按 `维度表 + category + attribute` 合并，`supporting_asins` 取并集。
-
-### 3. 写回源表
-
-```bash
-python scripts/write_results.py "PATH/TO/source.xlsx" attribute_analysis.json
+```
+属性分析
+单ASIN属性分析   ← ASIN | 核心属性1…N（N=本批最长；空位=无）
+产品属性
+功能属性
+配件属性
 ```
 
-**必须写回用户指定的源文件路径**，不要默认另存副本（除非用户明确要求）。
-
-脚本负责：校验 ASIN、去重、算 count/frequency、删除并重建三张结果表、插在「属性分析」后。不修改「属性分析」内容及其他业务 Sheet。
-
-结果表**仅**四列：
-
-| 属性类别 | 属性描述 | 出现次数 | 出现频率 |
-
-行排序（程序）：按「属性类别」归组；类别按组内最高频率降序；组内按频率、次数降序。
+汇总表：`属性类别 | 属性描述 | 出现次数 | 出现频率`
 
 ## 程序 vs AI
 
 | 程序 | AI |
 |---|---|
-| 源文件读写、表头定位 | 事实发现、三维归类 |
-| ASIN 校验与去重 | 类别名统一与标准化 |
-| count / frequency、类别归组排序 | supporting_asins 判断 |
-| Sheet 写入与顺序 | （可选）形态分流/事实分级 |
+| Excel I/O | A：单 ASIN 纯事实提炼（求全、求准） |
+| 生成核心属性1…N，空位填无 | B：归维 + 中文同义合并 |
+| count / frequency；文件占用时另存 | supporting_asins |
 
 ## 红线
 
-1. 不写死类目属性模板  
-2. 不按常识补全未出现的事实  
-3. 不为某次测试商品 hardcode  
-4. 兼容 ≠ 包装标配  
-5. 结果表不得增加四列以外的展示字段  
+1. 单 ASIN 只用「核心属性k」中性列，不预判功能/材质列名  
+2. 模块 A 不做分析结论，但**不得漏抽原文已有客观事实**  
+3. 无类目 hardcode；无关键词脚本充当分析结果  
+4. 「无」不参与汇总  
+5. 源表 ASIN 唯一性由使用方保证  
 
-## 明确不做
+## 验收
 
-飞书、在线抓取、数据库、RAG、多 Agent、Web UI、图片分析、Listing 生成、选品/价格/销量/BSR 分析、类目专用规则。
-
-## 验收自检
-
-- [ ] 写回用户指定源文件；「属性分析」原文不变  
-- [ ] 结果仅四列；类别归组整齐  
-- [ ] supporting_asins ⊆ 输入；统计由程序计算  
-- [ ] 三表位置正确；重复运行不堆 Sheet  
+- [ ] 一行一 ASIN；核心属性1…N；空为无  
+- [ ] 盖住原文后，核心属性仍能覆盖该 Listing 主要客观信息  
+- [ ] 三张汇总由模块 B 归维合并；频率由程序计算  
+- [ ] 换类目模板约定不变仍可运行  
+- [ ] 大批量已分批完成模块 A，再全量模块 B  

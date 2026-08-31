@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate AI attribute JSON, compute stats, write result worksheets."""
+"""Write one-row-per-ASIN core-attribute wide sheet + LLM summary sheets."""
 
 from __future__ import annotations
 
@@ -22,14 +22,22 @@ if str(_SCRIPTS_DIR) not in sys.path:
 from read_source import ReadSourceError, read_source  # noqa: E402
 
 SOURCE_SHEET = "属性分析"
-RESULT_SHEETS = ("产品属性", "功能属性", "配件属性")
-RESULT_KEYS = (
+DETAIL_SHEET = "单ASIN属性分析"
+DIMENSIONS = ("产品属性", "功能属性", "配件属性")
+RESULT_SHEETS = (DETAIL_SHEET, *DIMENSIONS)
+SUMMARY_KEYS = (
     ("product_attributes", "产品属性"),
     ("function_attributes", "功能属性"),
     ("accessory_attributes", "配件属性"),
 )
-HEADERS = ("属性类别", "属性描述", "出现次数", "出现频率")
-COL_WIDTHS = (16, 64, 12, 12)
+
+EMPTY_VALUE = "无"
+CORE_ATTR_PREFIX = "核心属性"
+
+SUMMARY_HEADERS = ("属性类别", "属性描述", "出现次数", "出现频率")
+SUMMARY_COL_WIDTHS = (16, 64, 12, 12)
+
+MAX_CORE_ATTRIBUTES = 100
 
 
 class WriteResultsError(Exception):
@@ -50,18 +58,106 @@ def _load_analysis(path: Path) -> dict[str, Any]:
     return data
 
 
-def _normalize_items(
+def normalize_asin_profiles(
+    analysis: dict[str, Any],
+    *,
+    valid_asins: set[str],
+    asin_order: list[str],
+) -> tuple[list[dict[str, Any]], int]:
+    """Return (profiles in source order, N=max core attr count)."""
+    if "asin_profiles" not in analysis:
+        raise WriteResultsError("AI JSON 格式错误: 缺少字段 asin_profiles")
+
+    items = analysis["asin_profiles"]
+    if not isinstance(items, list):
+        raise WriteResultsError("AI JSON 格式错误: asin_profiles 必须是数组")
+
+    by_asin: dict[str, list[str]] = {}
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise WriteResultsError(f"AI JSON 格式错误: asin_profiles[{i}] 必须是对象")
+
+        asin = item.get("asin")
+        attrs = item.get("core_attributes")
+        if not isinstance(asin, str) or not asin.strip():
+            raise WriteResultsError(f"AI JSON 格式错误: asin_profiles[{i}].asin 无效")
+        asin = asin.strip()
+        if asin not in valid_asins:
+            continue
+        if not isinstance(attrs, list):
+            raise WriteResultsError(
+                f"AI JSON 格式错误: asin_profiles[{i}].core_attributes 必须是数组"
+            )
+
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in attrs:
+            if not isinstance(raw, str):
+                continue
+            text = raw.strip()
+            if not text or text == EMPTY_VALUE:
+                continue
+            if text in seen:
+                continue
+            seen.add(text)
+            cleaned.append(text)
+            if len(cleaned) >= MAX_CORE_ATTRIBUTES:
+                break
+
+        # Later profile for same ASIN replaces earlier (last wins) or merge?
+        # Prefer first non-empty; if duplicate ASIN entries, merge unique preserving order.
+        if asin in by_asin:
+            existing = by_asin[asin]
+            for text in cleaned:
+                if text not in existing and len(existing) < MAX_CORE_ATTRIBUTES:
+                    existing.append(text)
+        else:
+            by_asin[asin] = cleaned
+
+    max_n = max((len(v) for v in by_asin.values()), default=0)
+    if max_n > MAX_CORE_ATTRIBUTES:
+        max_n = MAX_CORE_ATTRIBUTES
+
+    profiles: list[dict[str, Any]] = []
+    for asin in asin_order:
+        attrs = by_asin.get(asin, [])
+        profiles.append({"asin": asin, "core_attributes": attrs})
+
+    return profiles, max_n
+
+
+def build_detail_headers(max_n: int) -> list[str]:
+    return ["ASIN"] + [f"{CORE_ATTR_PREFIX}{i}" for i in range(1, max_n + 1)]
+
+
+def build_detail_matrix(
+    profiles: list[dict[str, Any]],
+    max_n: int,
+) -> tuple[list[str], list[list[str]]]:
+    headers = build_detail_headers(max_n)
+    rows: list[list[str]] = []
+    for p in profiles:
+        attrs = list(p["core_attributes"])[:max_n]
+        while len(attrs) < max_n:
+            attrs.append(EMPTY_VALUE)
+        rows.append([p["asin"], *attrs])
+    return headers, rows
+
+
+def normalize_summary_dimension(
     items: Any,
     *,
     key_name: str,
     valid_asins: set[str],
+    profiled_asins: set[str],
+    asin_count: int,
 ) -> list[dict[str, Any]]:
     if items is None:
         return []
     if not isinstance(items, list):
         raise WriteResultsError(f"AI JSON 格式错误: {key_name} 必须是数组")
 
-    normalized: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for i, item in enumerate(items):
         if not isinstance(item, dict):
             raise WriteResultsError(f"AI JSON 格式错误: {key_name}[{i}] 必须是对象")
@@ -89,25 +185,58 @@ def _normalize_items(
                 continue
             if asin not in valid_asins:
                 continue
+            if asin not in profiled_asins:
+                continue
             seen.add(asin)
             cleaned.append(asin)
 
         if not cleaned:
             continue
 
-        normalized.append(
+        count = len(cleaned)
+        rows.append(
             {
-                "category": category.strip(),
-                "attribute": attribute.strip(),
-                "supporting_asins": cleaned,
-                "count": len(cleaned),
+                "属性类别": category.strip(),
+                "属性描述": attribute.strip(),
+                "出现次数": count,
+                "出现频率": round(count / asin_count, 2),
             }
         )
-    return normalized
+    return _sort_rows_by_category(rows)
+
+
+def build_summary_rows(
+    analysis: dict[str, Any],
+    *,
+    valid_asins: set[str],
+    profiles: list[dict[str, Any]],
+    asin_count: int,
+) -> dict[str, list[dict[str, Any]]]:
+    if asin_count <= 0:
+        raise WriteResultsError("没有有效 ASIN")
+
+    missing = [k for k, _ in SUMMARY_KEYS if k not in analysis]
+    if missing:
+        raise WriteResultsError(
+            f"AI JSON 格式错误: 缺少字段 {', '.join(missing)}"
+        )
+
+    # All source ASINs appear in profiles (may have empty core_attributes).
+    profiled_asins = {p["asin"] for p in profiles} or valid_asins
+
+    out: dict[str, list[dict[str, Any]]] = {}
+    for key, sheet_name in SUMMARY_KEYS:
+        out[sheet_name] = normalize_summary_dimension(
+            analysis[key],
+            key_name=key,
+            valid_asins=valid_asins,
+            profiled_asins=profiled_asins,
+            asin_count=asin_count,
+        )
+    return out
 
 
 def _sort_rows_by_category(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group by 属性类别: categories ordered by max frequency, rows by frequency within."""
     by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
         by_cat[str(row["属性类别"])].append(row)
@@ -135,79 +264,115 @@ def _sort_rows_by_category(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return ordered
 
 
-def compute_result_rows(
-    analysis: dict[str, Any],
+def _style_sheet(
+    ws: Worksheet,
     *,
-    valid_asins: set[str],
-    asin_count: int,
-) -> dict[str, list[dict[str, Any]]]:
-    if asin_count <= 0:
-        raise WriteResultsError("没有有效 ASIN")
-
-    missing_keys = [k for k, _ in RESULT_KEYS if k not in analysis]
-    if missing_keys:
-        raise WriteResultsError(
-            f"AI JSON 格式错误: 缺少字段 {', '.join(missing_keys)}"
-        )
-
-    out: dict[str, list[dict[str, Any]]] = {}
-    for key, sheet_name in RESULT_KEYS:
-        items = _normalize_items(
-            analysis[key], key_name=key, valid_asins=valid_asins
-        )
-        rows: list[dict[str, Any]] = []
-        for item in items:
-            count = item["count"]
-            frequency = round(count / asin_count, 2)
-            rows.append(
-                {
-                    "属性类别": item["category"],
-                    "属性描述": item["attribute"],
-                    "出现次数": count,
-                    "出现频率": frequency,
-                }
-            )
-        out[sheet_name] = _sort_rows_by_category(rows)
-    return out
-
-
-def _style_sheet(ws: Worksheet, row_count: int) -> None:
+    headers: list[str],
+    row_count: int,
+    col_widths: list[float] | None = None,
+    frequency_col: int | None = None,
+) -> None:
     bold = Font(bold=True)
-    for col, header in enumerate(HEADERS, start=1):
+    for col, header in enumerate(headers, start=1):
         cell = ws.cell(row=1, column=col, value=header)
         cell.font = bold
 
-    for row_idx in range(2, row_count + 2):
-        ws.cell(row=row_idx, column=4).number_format = "0.00"
+    if frequency_col is not None:
+        for row_idx in range(2, row_count + 2):
+            ws.cell(row=row_idx, column=frequency_col).number_format = "0.00"
 
-    ws.freeze_panes = "A2"
+    ws.freeze_panes = "B2" if headers and headers[0] == "ASIN" else "A2"
     last_row = max(row_count + 1, 1)
-    ws.auto_filter.ref = f"A1:D{last_row}"
+    last_col = get_column_letter(len(headers)) if headers else "A"
+    if headers:
+        ws.auto_filter.ref = f"A1:{last_col}{last_row}"
 
-    for idx, width in enumerate(COL_WIDTHS, start=1):
+    if col_widths is None:
+        col_widths = [16] + [18] * max(0, len(headers) - 1)
+    for idx, width in enumerate(col_widths[: len(headers)], start=1):
         ws.column_dimensions[get_column_letter(idx)].width = width
 
 
-def _write_sheet_rows(ws: Worksheet, rows: list[dict[str, Any]]) -> None:
+def _write_detail_sheet(
+    ws: Worksheet,
+    headers: list[str],
+    rows: list[list[str]],
+) -> None:
     for r_idx, row in enumerate(rows, start=2):
-        ws.cell(row=r_idx, column=1, value=row["属性类别"])
-        ws.cell(row=r_idx, column=2, value=row["属性描述"])
-        ws.cell(row=r_idx, column=3, value=row["出现次数"])
-        ws.cell(row=r_idx, column=4, value=row["出现频率"])
-    _style_sheet(ws, len(rows))
+        for c_idx, value in enumerate(row, start=1):
+            ws.cell(row=r_idx, column=c_idx, value=value)
+    widths = [16] + [18] * max(0, len(headers) - 1)
+    _style_sheet(ws, headers=headers, row_count=len(rows), col_widths=widths)
 
 
-def write_results(xlsx_path: Path, analysis: dict[str, Any]) -> dict[str, Any]:
-    """Write result sheets into the given workbook path (in-place source file)."""
+def _write_summary_sheet(ws: Worksheet, rows: list[dict[str, Any]]) -> None:
+    for r_idx, row in enumerate(rows, start=2):
+        for c_idx, key in enumerate(SUMMARY_HEADERS, start=1):
+            ws.cell(row=r_idx, column=c_idx, value=row[key])
+    _style_sheet(
+        ws,
+        headers=list(SUMMARY_HEADERS),
+        row_count=len(rows),
+        col_widths=list(SUMMARY_COL_WIDTHS),
+        frequency_col=4,
+    )
+
+
+def default_alt_output_path(xlsx_path: Path) -> Path:
+    """同目录另存名：原名_属性分析结果.xlsx"""
+    return xlsx_path.with_name(f"{xlsx_path.stem}_属性分析结果{xlsx_path.suffix}")
+
+
+def _save_workbook(wb, primary: Path, *, alt: Path | None) -> Path:
+    """优先写 primary；Permission denied / 占用时改写 alt。"""
+    try:
+        wb.save(primary)
+        return primary
+    except OSError as exc:
+        err = str(exc).lower()
+        locked = (
+            getattr(exc, "errno", None) == 13
+            or "permission denied" in err
+            or "being used" in err
+            or "access is denied" in err
+        )
+        if not locked or alt is None:
+            raise WriteResultsError(f"文件写入失败: {exc}") from exc
+        if alt.resolve() == primary.resolve():
+            raise WriteResultsError(f"文件写入失败: {exc}") from exc
+        try:
+            wb.save(alt)
+        except OSError as alt_exc:
+            raise WriteResultsError(
+                f"源文件可能被占用，且另存也失败。源: {exc}; 另存({alt}): {alt_exc}"
+            ) from alt_exc
+        return alt
+
+
+def write_results(
+    xlsx_path: Path,
+    analysis: dict[str, Any],
+    *,
+    output_path: Path | None = None,
+) -> dict[str, Any]:
     try:
         source = read_source(xlsx_path)
     except ReadSourceError as exc:
         raise WriteResultsError(str(exc)) from exc
 
-    valid_asins = {r["asin"] for r in source["records"]}
+    asin_order = [r["asin"] for r in source["records"]]
+    valid_asins = set(asin_order)
     asin_count = source["asin_count"]
-    sheet_rows = compute_result_rows(
-        analysis, valid_asins=valid_asins, asin_count=asin_count
+
+    profiles, max_n = normalize_asin_profiles(
+        analysis, valid_asins=valid_asins, asin_order=asin_order
+    )
+    detail_headers, detail_rows = build_detail_matrix(profiles, max_n)
+    summary_rows = build_summary_rows(
+        analysis,
+        valid_asins=valid_asins,
+        profiles=profiles,
+        asin_count=asin_count,
     )
 
     try:
@@ -215,6 +380,7 @@ def write_results(xlsx_path: Path, analysis: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         raise WriteResultsError(f"无法打开 Excel 文件: {exc}") from exc
 
+    saved_to: Path
     try:
         if SOURCE_SHEET not in wb.sheetnames:
             raise WriteResultsError(f"未找到子表「{SOURCE_SHEET}」")
@@ -229,15 +395,19 @@ def write_results(xlsx_path: Path, analysis: dict[str, Any]) -> dict[str, Any]:
             raise WriteResultsError(f"未找到子表「{SOURCE_SHEET}」")
 
         base_idx = wb.sheetnames.index(SOURCE_SHEET)
-        for offset, sheet_name in enumerate(RESULT_SHEETS):
-            ws = wb.create_sheet(sheet_name, base_idx + 1 + offset)
-            _write_sheet_rows(ws, sheet_rows[sheet_name])
+
+        ws_detail = wb.create_sheet(DETAIL_SHEET, base_idx + 1)
+        _write_detail_sheet(ws_detail, detail_headers, detail_rows)
+
+        for offset, dim in enumerate(DIMENSIONS):
+            ws = wb.create_sheet(dim, base_idx + 2 + offset)
+            _write_summary_sheet(ws, summary_rows[dim])
 
         names = wb.sheetnames
         source_idx = names.index(SOURCE_SHEET)
         desired = list(RESULT_SHEETS)
         current_after = names[source_idx + 1 : source_idx + 1 + len(RESULT_SHEETS)]
-        if current_after != list(desired):
+        if current_after != desired:
             sheets = wb._sheets  # noqa: SLF001
             result_objs = [wb[n] for n in RESULT_SHEETS]
             for n in RESULT_SHEETS:
@@ -250,35 +420,46 @@ def write_results(xlsx_path: Path, analysis: dict[str, Any]) -> dict[str, Any]:
         if remaining_protected != protected:
             raise WriteResultsError("写入失败: 检测到无关工作表被改动，已中止保存")
 
-        try:
-            wb.save(xlsx_path)
-        except OSError as exc:
-            raise WriteResultsError(f"文件写入失败: {exc}") from exc
+        if output_path is not None:
+            saved_to = _save_workbook(wb, output_path, alt=None)
+        else:
+            saved_to = _save_workbook(
+                wb, xlsx_path, alt=default_alt_output_path(xlsx_path)
+            )
     finally:
         wb.close()
 
     return {
         "source_file": str(xlsx_path.resolve()),
+        "output_file": str(saved_to.resolve()),
+        "saved_as_alternate": saved_to.resolve() != xlsx_path.resolve(),
         "asin_count": asin_count,
-        "sheets": {name: len(sheet_rows[name]) for name in RESULT_SHEETS},
+        "core_attribute_columns": max_n,
+        "sheets": {
+            DETAIL_SHEET: len(detail_rows),
+            **{d: len(summary_rows[d]) for d in DIMENSIONS},
+        },
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="将 AI 属性分析结果写回源 Excel（产品属性/功能属性/配件属性）"
+        description="写回单ASIN核心属性宽表，并写入LLM三维同义合并汇总"
     )
-    parser.add_argument("xlsx_path", type=Path, help="源 Excel .xlsx 路径（原地写回）")
+    parser.add_argument("xlsx_path", type=Path, help="源 Excel .xlsx（读取源表；默认原地写回）")
+    parser.add_argument("analysis_json", type=Path, help="AI 分析 JSON")
     parser.add_argument(
-        "analysis_json",
+        "-o",
+        "--output",
         type=Path,
-        help="AI 输出的分析 JSON 文件路径",
+        default=None,
+        help="可选：指定输出路径；默认写回源文件，占用失败则另存为「原名_属性分析结果.xlsx」",
     )
     args = parser.parse_args(argv)
 
     try:
         analysis = _load_analysis(args.analysis_json)
-        summary = write_results(args.xlsx_path, analysis)
+        summary = write_results(args.xlsx_path, analysis, output_path=args.output)
     except WriteResultsError as exc:
         print(str(exc), file=sys.stderr)
         return 1
